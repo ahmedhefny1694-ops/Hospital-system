@@ -1,0 +1,1377 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>نظام إدارة ومحاسبة المستشفى - الدفع النقدي</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, updateDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // تهيئة Firebase والمصادقة وقاعدة البيانات السحابية
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'hospital-cash-system';
+        const rawConfig = typeof __firebase_config !== 'undefined' ? __firebase_config : null;
+
+        let db = null;
+        let auth = null;
+        let currentUser = null;
+        let cloudSyncEnabled = false;
+
+        window.cloudState = {
+            enabled: false,
+            userId: null,
+            statusMessage: 'جاري تهيئة الاتصال السحابي...'
+        };
+
+        async function initCloudDatabase() {
+            try {
+                if (!rawConfig) {
+                    window.cloudState.statusMessage = 'وضع التجربة المحلي (لا يوجد إعداد قاعدة بيانات سحابية)';
+                    window.updateSyncIndicator?.();
+                    return;
+                }
+
+                const firebaseConfig = JSON.parse(rawConfig);
+                const app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    currentUser = user;
+                    if (user) {
+                        cloudSyncEnabled = true;
+                        window.cloudState.enabled = true;
+                        window.cloudState.userId = user.uid;
+                        window.cloudState.statusMessage = 'متصل سحابياً • مزامنة لحظية نشطة';
+                        window.updateSyncIndicator?.();
+                        subscribeToCloudTickets();
+                    } else {
+                        cloudSyncEnabled = false;
+                        window.cloudState.enabled = false;
+                        window.cloudState.statusMessage = 'غير متصل بالسحابة';
+                        window.updateSyncIndicator?.();
+                    }
+                });
+            } catch (err) {
+                console.error('Cloud init error:', err);
+                window.cloudState.enabled = false;
+                window.cloudState.statusMessage = 'تعذر الاتصال السحابي • يعمل محلياً';
+                window.updateSyncIndicator?.();
+            }
+        }
+
+        function getTicketsCollectionRef() {
+            return collection(db, 'artifacts', appId, 'public', 'data', 'hospital_tickets');
+        }
+
+        function subscribeToCloudTickets() {
+            if (!cloudSyncEnabled || !currentUser || !db) return;
+
+            const colRef = getTicketsCollectionRef();
+            onSnapshot(
+                colRef,
+                (snapshot) => {
+                    const cloudList = [];
+                    snapshot.forEach((docSnap) => {
+                        const data = docSnap.data();
+                        if (data && data.id) {
+                            cloudList.push({
+                                ...data,
+                                items: Array.isArray(data.items) ? data.items : []
+                            });
+                        }
+                    });
+
+                    // ترتيب التذاكر من الأحدث للأقدم في الذاكرة
+                    cloudList.sort((a, b) => Number(b.id) - Number(a.id));
+
+                    if (cloudList.length > 0) {
+                        window.tickets = cloudList;
+                        const maxId = Math.max(...cloudList.map((t) => Number(t.id) || 1000));
+                        window.nextTicketId = Math.max(window.nextTicketId || 1003, maxId + 1);
+                    } else if (window.tickets && window.tickets.length > 0) {
+                        // رفع البيانات الأولية إذا كانت المجموعة السحابية فارغة لأول مرة
+                        window.tickets.forEach((t) => saveTicketToCloud(t));
+                    }
+
+                    window.renderAllViews?.();
+                },
+                (error) => {
+                    console.error('Snapshot error:', error);
+                    window.showToast?.('حدث خطأ أثناء مزامنة البيانات من السحابة', 'error');
+                }
+            );
+        }
+
+        async function saveTicketToCloud(ticket) {
+            if (!cloudSyncEnabled || !currentUser || !db || !ticket) return;
+            try {
+                const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'hospital_tickets', String(ticket.id));
+                await setDoc(docRef, {
+                    ...ticket,
+                    updatedAt: new Date().toISOString(),
+                    updatedBy: currentUser.uid
+                });
+            } catch (err) {
+                console.error('Save ticket error:', err);
+                window.showToast?.('تعذر حفظ الفاتورة على قاعدة البيانات السحابية', 'error');
+            }
+        }
+
+        async function patchTicketInCloud(ticketId, partialData) {
+            if (!cloudSyncEnabled || !currentUser || !db) return;
+            try {
+                const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'hospital_tickets', String(ticketId));
+                await updateDoc(docRef, {
+                    ...partialData,
+                    updatedAt: new Date().toISOString(),
+                    updatedBy: currentUser.uid
+                });
+            } catch (err) {
+                console.error('Patch ticket error:', err);
+                window.showToast?.('تعذر تحديث حالة الفاتورة سحابياً', 'error');
+            }
+        }
+
+        window.saveTicketToCloud = saveTicketToCloud;
+        window.patchTicketInCloud = patchTicketInCloud;
+
+        window.addEventListener('DOMContentLoaded', () => {
+            initCloudDatabase();
+        });
+    </script>
+    <style>
+        body {
+            font-family: 'Cairo', sans-serif;
+            background-color: #f4f7fa;
+        }
+        /* تنسيقات الطباعة لإخفاء واجهة النظام وطباعة الإيصال أو الإذن فقط */
+        @media print {
+            body * {
+                visibility: hidden;
+            }
+            #print-area, #print-area * {
+                visibility: visible;
+            }
+            #print-area {
+                position: fixed;
+                left: 0;
+                top: 0;
+                width: 100%;
+                padding: 20px;
+                background: white;
+            }
+            .no-print {
+                display: none !important;
+            }
+        }
+        /* تخصيص شريط التمرير */
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #f1f5f9;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #cbd5e1;
+            border-radius: 9999px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #94a3b8;
+        }
+    </style>
+</head>
+<body class="text-slate-800 antialiased min-h-screen flex flex-col">
+
+    <!-- شريط التنقل العلوي والملخص الإحصائي -->
+    <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between py-3 gap-3">
+                <!-- الشعار واسم المستشفى -->
+                <div class="flex items-center gap-3">
+                    <div class="w-11 h-11 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-md shadow-blue-200">
+                        <i class="fa-solid fa-hospital text-xl"></i>
+                    </div>
+                    <div>
+                        <h1 class="text-lg sm:text-xl font-extrabold text-slate-900 leading-tight">مستشفى الشفاء التخصصي</h1>
+                        <p id="sync-status-text" class="text-xs text-slate-500 font-semibold flex items-center gap-1.5">
+                            <span id="sync-status-dot" class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+                            <span>جاري تهيئة الربط اللحظي (طوارئ • استقبال • حسابات)...</span>
+                        </p>
+                    </div>
+                </div>
+
+                <!-- بطاقات الإحصائيات السريعة للوردية -->
+                <div class="grid grid-cols-3 gap-2 sm:gap-4">
+                    <div class="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-center">
+                        <span class="block text-[11px] font-bold text-emerald-700">إيراد الوردية</span>
+                        <span id="stat-revenue" class="text-sm sm:text-base font-extrabold text-emerald-800">0 ج.م</span>
+                    </div>
+                    <div class="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-center">
+                        <span class="block text-[11px] font-bold text-amber-700">في انتظار السداد</span>
+                        <span id="stat-pending" class="text-sm sm:text-base font-extrabold text-amber-800">0</span>
+                    </div>
+                    <div class="bg-blue-50 border border-blue-200 rounded-xl px-3 py-2 text-center">
+                        <span class="block text-[11px] font-bold text-blue-700">حالات خالصة</span>
+                        <span id="stat-paid" class="text-sm sm:text-base font-extrabold text-blue-800">0</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- أزرار التبديل بين الأجهزة الثلاثة -->
+            <nav class="flex gap-2 pb-3 overflow-x-auto" aria-label="الأقسام">
+                <button onclick="switchTab('emergency')" id="tab-emergency"
+                    class="flex-1 min-w-[140px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-sm transition-all bg-blue-600 text-white shadow-md shadow-blue-200">
+                    <i class="fa-solid fa-truck-medical"></i>
+                    <span>1. جهاز الطوارئ</span>
+                </button>
+                <button onclick="switchTab('reception')" id="tab-reception"
+                    class="flex-1 min-w-[140px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-sm transition-all bg-slate-100 text-slate-600 hover:bg-slate-200">
+                    <i class="fa-solid fa-clipboard-user"></i>
+                    <span>2. جهاز الاستقبال</span>
+                </button>
+                <button onclick="switchTab('accounting')" id="tab-accounting"
+                    class="flex-1 min-w-[140px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-sm transition-all bg-slate-100 text-slate-600 hover:bg-slate-200 relative">
+                    <i class="fa-solid fa-cash-register"></i>
+                    <span>3. الحسابات والخزينة</span>
+                    <span id="badge-pending-count" class="hidden bg-rose-500 text-white text-xs font-extrabold px-2 py-0.5 rounded-full">0</span>
+                </button>
+            </nav>
+        </div>
+    </header>
+
+    <!-- منطقة التنبيهات العائمة (Toast) -->
+    <div id="toast-container" class="fixed bottom-4 left-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+    <!-- المحتوى الرئيسي -->
+    <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+
+        <!-- ========================================================= -->
+        <!-- القسم الأول: شاشة الطوارئ (Emergency) -->
+        <!-- ========================================================= -->
+        <section id="view-emergency" class="space-y-6">
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                
+                <!-- نموذج تسجيل حالة طوارئ وإضافة الإجراءات -->
+                <div class="lg:col-span-8 bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                    <div class="flex items-center justify-between border-b border-slate-100 pb-4 mb-5">
+                        <div class="flex items-center gap-2.5">
+                            <span class="w-9 h-9 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center">
+                                <i class="fa-solid fa-heart-pulse text-lg"></i>
+                            </span>
+                            <div>
+                                <h2 class="text-lg font-extrabold text-slate-800">تسجيل تذكرة طوارئ جديدة</h2>
+                                <p class="text-xs text-slate-500">سجّل بيانات المريض والإجراءات الطبية لإرسالها فوراً للخزينة</p>
+                            </div>
+                        </div>
+                        <button type="button" onclick="resetEmergencyForm()" class="text-xs font-bold text-slate-500 hover:text-rose-600 bg-slate-100 hover:bg-rose-50 px-3 py-1.5 rounded-lg transition">
+                            <i class="fa-solid fa-rotate-right ml-1"></i> تفريغ الحقول
+                        </button>
+                    </div>
+
+                    <!-- بيانات المريض -->
+                    <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+                        <div class="sm:col-span-2">
+                            <label class="block text-xs font-bold text-slate-700 mb-1.5">اسم المريض بالكامل <span class="text-rose-500">*</span></label>
+                            <input type="text" id="er-name" placeholder="مثال: أحمد محمود عبد الله"
+                                class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold text-slate-700 mb-1.5">السن</label>
+                            <input type="number" id="er-age" placeholder="35" min="0" max="120"
+                                class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold text-slate-700 mb-1.5">رقم الهاتف</label>
+                            <input type="tel" id="er-phone" placeholder="010xxxxxxxx"
+                                class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                        </div>
+                        <div class="sm:col-span-2 md:col-span-4">
+                            <label class="block text-xs font-bold text-slate-700 mb-1.5">التشخيص المبدئي / الشكوى</label>
+                            <input type="text" id="er-complaint" placeholder="مثال: ارتفاع ضغط الدم، جرح قطعي، ضيق تنفس..."
+                                class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                        </div>
+                    </div>
+
+                    <!-- قائمة الإجراءات السريعة والمستهلكات -->
+                    <div class="mb-5">
+                        <div class="flex items-center justify-between mb-2.5">
+                            <label class="text-xs font-extrabold text-slate-700">اضغط لإضافة إجراء طبي أو مستهلكات:</label>
+                            <span class="text-[11px] text-slate-400">الأسعار بالجنيه المصري</span>
+                        </div>
+                        <div id="quick-services-grid" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                            <!-- يتم توليد الأزرار عبر JS -->
+                        </div>
+                    </div>
+
+                    <!-- إضافة بند يدوي مخصص -->
+                    <div class="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                        <label class="block text-xs font-bold text-slate-700 mb-2">إضافة خدمة أو دواء غير مدرج بالقائمة:</label>
+                        <div class="flex flex-col sm:flex-row gap-2">
+                            <input type="text" id="custom-item-name" placeholder="اسم الخدمة أو المستهلك الطبي..."
+                                class="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                            <input type="number" id="custom-item-price" placeholder="السعر (ج.م)" min="1"
+                                class="w-full sm:w-32 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                            <button type="button" onclick="addCustomServiceToCart()"
+                                class="bg-slate-800 hover:bg-slate-900 text-white font-bold text-sm px-4 py-2 rounded-xl transition flex items-center justify-center gap-1.5">
+                                <i class="fa-solid fa-plus"></i> إضافة
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ملخص تذكرة الطوارئ الحالية -->
+                <div class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6 flex flex-col justify-between">
+                    <div>
+                        <div class="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
+                            <h3 class="font-extrabold text-slate-800 flex items-center gap-2">
+                                <i class="fa-solid fa-file-invoice text-blue-600"></i>
+                                بنود التذكرة الحالية
+                            </h3>
+                            <span id="er-items-count" class="bg-blue-100 text-blue-700 text-xs font-extrabold px-2.5 py-0.5 rounded-full">0 بنود</span>
+                        </div>
+
+                        <div id="er-cart-list" class="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
+                            <div class="text-center py-10 text-slate-400 text-sm">
+                                <i class="fa-solid fa-basket-shopping text-2xl mb-2 block opacity-40"></i>
+                                لم يتم اختيار أي إجراءات بعد
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="border-t border-slate-200 pt-4 mt-6 space-y-4">
+                        <div class="flex items-center justify-between">
+                            <span class="text-sm font-bold text-slate-600">الإجمالي المطلوب سداده:</span>
+                            <span id="er-cart-total" class="text-2xl font-extrabold text-blue-700">0 ج.م</span>
+                        </div>
+
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <button type="button" onclick="submitEmergencyTicket('under_treatment')"
+                                class="w-full py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm transition flex items-center justify-center gap-1.5">
+                                <i class="fa-solid fa-bed-pulse"></i> حفظ (تحت العلاج)
+                            </button>
+                            <button type="button" onclick="submitEmergencyTicket('pending_payment')"
+                                class="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs sm:text-sm shadow-md shadow-blue-200 transition flex items-center justify-center gap-1.5">
+                                <i class="fa-solid fa-paper-plane"></i> إرسال للحسابات
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- قائمة الحالات المسجلة في الطوارئ اليوم -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                <h3 class="font-extrabold text-slate-800 mb-4 flex items-center gap-2">
+                    <i class="fa-solid fa-list-check text-blue-600"></i>
+                    متابعة حالات الطوارئ اليوم (تحديث لحظي من الحسابات)
+                </h3>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-right border-collapse">
+                        <thead>
+                            <tr class="bg-slate-50 text-slate-600 text-xs font-extrabold border-b border-slate-200">
+                                <th class="py-3 px-4 rounded-tr-xl">رقم التذكرة</th>
+                                <th class="py-3 px-4">اسم المريض</th>
+                                <th class="py-3 px-4">الشكوى</th>
+                                <th class="py-3 px-4">الإجراءات</th>
+                                <th class="py-3 px-4">الإجمالي</th>
+                                <th class="py-3 px-4">الحالة المالية</th>
+                                <th class="py-3 px-4 rounded-tl-xl">إجراء</th>
+                            </tr>
+                        </thead>
+                        <tbody id="er-patients-table" class="divide-y divide-slate-100 text-sm">
+                            <!-- يملأ تلقائياً -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ========================================================= -->
+        <!-- القسم الثاني: شاشة الاستقبال (Reception) -->
+        <!-- ========================================================= -->
+        <section id="view-reception" class="hidden space-y-6">
+            <!-- نموذج حجز عيادة خارجية سريع -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                <div class="flex items-center gap-2.5 border-b border-slate-100 pb-4 mb-5">
+                    <span class="w-9 h-9 rounded-lg bg-indigo-100 text-indigo-600 flex items-center justify-center">
+                        <i class="fa-solid fa-stethoscope text-lg"></i>
+                    </span>
+                    <div>
+                        <h2 class="text-lg font-extrabold text-slate-800">حجز عيادة خارجية / خدمة استقبال</h2>
+                        <p class="text-xs text-slate-500">تسجيل مريض جديد وتوجيهه للخزينة لدفع رسوم الكشف</p>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 items-end">
+                    <div class="lg:col-span-2">
+                        <label class="block text-xs font-bold text-slate-700 mb-1.5">اسم المريض <span class="text-rose-500">*</span></label>
+                        <input type="text" id="rec-name" placeholder="أدخل اسم المريض..."
+                            class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-700 mb-1.5">رقم الهاتف</label>
+                        <input type="tel" id="rec-phone" placeholder="01xxxxxxxxx"
+                            class="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-700 mb-1.5">العيادة / الخدمة</label>
+                        <select id="rec-clinic" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                            <option value="كشف باطنة وقلب|250">عيادة الباطنة والقلب (250 ج.م)</option>
+                            <option value="كشف عظام|250">عيادة العظام (250 ج.م)</option>
+                            <option value="كشف أطفال|200">عيادة الأطفال (200 ج.م)</option>
+                            <option value="كشف جراحة عامة|300">عيادة الجراحة (300 ج.م)</option>
+                            <option value="كشف نساء وتوليد|250">عيادة النساء والتوليد (250 ج.م)</option>
+                            <option value="استشارة / متابعة|100">استشارة / متابعة (100 ج.م)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <button type="button" onclick="submitReceptionBooking()"
+                            class="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md shadow-indigo-200 transition flex items-center justify-center gap-2">
+                            <i class="fa-solid fa-paper-plane"></i> إرسال للخزينة
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- السجل الشامل اللحظي للاستقبال -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+                    <div>
+                        <h3 class="font-extrabold text-slate-800 flex items-center gap-2">
+                            <i class="fa-solid fa-users-viewfinder text-indigo-600"></i>
+                            السجل اللحظي لجميع مرضى المستشفى (طوارئ وعيادات)
+                        </h3>
+                        <p class="text-xs text-slate-500 mt-0.5">متابعة حالة الدفع قبل الدخول أو الخروج، والتحويل للقسم الداخلي/العمليات، وطلب تقفيل الحساب</p>
+                    </div>
+                    <div class="flex gap-2">
+                        <input type="text" id="rec-search" onkeyup="renderAllViews()" placeholder="بحث بالاسم أو رقم التذكرة..."
+                            class="rounded-xl border border-slate-300 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                </div>
+
+                <div class="overflow-x-auto">
+                    <table class="w-full text-right border-collapse">
+                        <thead>
+                            <tr class="bg-slate-50 text-slate-600 text-xs font-extrabold border-b border-slate-200">
+                                <th class="py-3 px-4 rounded-tr-xl">رقم الملف</th>
+                                <th class="py-3 px-4">القسم / المسار</th>
+                                <th class="py-3 px-4">اسم المريض</th>
+                                <th class="py-3 px-4">الهاتف</th>
+                                <th class="py-3 px-4">البيان / الخدمة</th>
+                                <th class="py-3 px-4">المبلغ</th>
+                                <th class="py-3 px-4">حالة السداد</th>
+                                <th class="py-3 px-4">إجراءات الاستقبال</th>
+                                <th class="py-3 px-4 rounded-tl-xl">إذن الدخول / الخروج</th>
+                            </tr>
+                        </thead>
+                        <tbody id="rec-all-patients-table" class="divide-y divide-slate-100 text-sm">
+                            <!-- يملأ تلقائياً -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ========================================================= -->
+        <!-- القسم الثالث: شاشة الحسابات والخزينة (Accounting & Cashier) -->
+        <!-- ========================================================= -->
+        <section id="view-accounting" class="hidden space-y-6">
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                
+                <!-- قائمة الفواتير المعلقة الواردة من الطوارئ والاستقبال -->
+                <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                    <div class="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
+                        <h2 class="font-extrabold text-slate-800 flex items-center gap-2">
+                            <i class="fa-solid fa-bell text-amber-500"></i>
+                            فواتير في انتظار التحصيل
+                        </h2>
+                        <span id="acc-pending-badge" class="bg-amber-100 text-amber-800 text-xs font-extrabold px-2.5 py-1 rounded-full">0 معلقة</span>
+                    </div>
+
+                    <div id="acc-pending-list" class="space-y-3 max-h-[500px] overflow-y-auto pr-1">
+                        <!-- قائمة البطاقات المعلقة -->
+                    </div>
+                </div>
+
+                <!-- شاشة مراجعة الفاتورة وتحصيل النقدية -->
+                <div class="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                    <div id="acc-empty-selection" class="text-center py-16 text-slate-400">
+                        <div class="w-16 h-16 rounded-full bg-slate-100 mx-auto flex items-center justify-center mb-3">
+                            <i class="fa-solid fa-hand-pointer text-2xl text-slate-400"></i>
+                        </div>
+                        <p class="font-bold text-slate-600">اختر فاتورة من القائمة الجانبية لمراجعتها وتحصيلها</p>
+                        <p class="text-xs mt-1">تظهر هنا الفواتير المرسلة من الطوارئ والاستقبال فوراً</p>
+                    </div>
+
+                    <div id="acc-invoice-details" class="hidden space-y-5">
+                        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+                            <div>
+                                <span id="inv-source-badge" class="text-xs font-extrabold px-2.5 py-1 rounded-lg bg-blue-100 text-blue-700">طوارئ</span>
+                                <h3 id="inv-patient-name" class="text-xl font-extrabold text-slate-900 mt-1.5">اسم المريض</h3>
+                                <p id="inv-meta" class="text-xs text-slate-500">رقم التذكرة: #1001 • التوقيت: 10:30 ص</p>
+                            </div>
+                            <div class="text-left">
+                                <span class="block text-xs text-slate-500">المبلغ الأساسي</span>
+                                <span id="inv-subtotal" class="text-lg font-extrabold text-slate-800">0 ج.م</span>
+                            </div>
+                        </div>
+
+                        <!-- جدول بنود الفاتورة -->
+                        <div class="border border-slate-200 rounded-xl overflow-hidden">
+                            <table class="w-full text-right text-sm">
+                                <thead class="bg-slate-50 text-xs font-extrabold text-slate-600 border-b border-slate-200">
+                                    <tr>
+                                        <th class="py-2.5 px-3">البند / الإجراء الطبي</th>
+                                        <th class="py-2.5 px-3 text-center">الكمية</th>
+                                        <th class="py-2.5 px-3 text-left">السعر</th>
+                                        <th class="py-2.5 px-3 text-left">الإجمالي</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="inv-items-tbody" class="divide-y divide-slate-100">
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <!-- الخصم وطريقة الدفع النقدي -->
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1.5">خصم إداري (ج.م - اختياري)</label>
+                                <input type="number" id="inv-discount" value="0" min="0" oninput="recalculateInvoiceTotal()"
+                                    class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-emerald-500">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1.5">طريقة التحصيل</label>
+                                <select id="inv-payment-method" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-emerald-500">
+                                    <option value="نقدي (كاش)">💵 نقدي (كاش)</option>
+                                    <option value="بطاقة بنكية (فيزا)">💳 بطاقة بنكية (فيزا)</option>
+                                    <option value="تحويل لحظي (إنستا باي)">📱 تحويل لحظي (إنستا باي)</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <!-- الصافي النهائي وزر التحصيل -->
+                        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-emerald-50 border border-emerald-200 p-4 rounded-2xl">
+                            <div>
+                                <span class="block text-xs font-bold text-emerald-700">الصافي المطلوب تحصيله الآن:</span>
+                                <span id="inv-net-total" class="text-3xl font-extrabold text-emerald-800">0 ج.م</span>
+                            </div>
+                            <button type="button" onclick="confirmPayment()"
+                                class="py-3.5 px-6 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-lg shadow-emerald-200 transition flex items-center justify-center gap-2">
+                                <i class="fa-solid fa-circle-check text-lg"></i>
+                                تأكيد التحصيل وطباعة الإيصال
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- سجل المقبوضات الخالصة اليوم -->
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+                <h3 class="font-extrabold text-slate-800 mb-4 flex items-center gap-2">
+                    <i class="fa-solid fa-vault text-emerald-600"></i>
+                    سجل المقبوضات النقدية المسددة في الوردية
+                </h3>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-right border-collapse">
+                        <thead>
+                            <tr class="bg-slate-50 text-slate-600 text-xs font-extrabold border-b border-slate-200">
+                                <th class="py-3 px-4 rounded-tr-xl">رقم الإيصال</th>
+                                <th class="py-3 px-4">اسم المريض</th>
+                                <th class="py-3 px-4">القسم</th>
+                                <th class="py-3 px-4">طريقة الدفع</th>
+                                <th class="py-3 px-4">الخصم</th>
+                                <th class="py-3 px-4">المبلغ المحصل</th>
+                                <th class="py-3 px-4">وقت السداد</th>
+                                <th class="py-3 px-4 rounded-tl-xl">طباعة</th>
+                            </tr>
+                        </thead>
+                        <tbody id="acc-paid-table" class="divide-y divide-slate-100 text-sm">
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- نافذة معاينة وطباعة الإيصال / إذن الدخول (Modal) -->
+    <div id="print-modal" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
+        <div class="bg-white rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
+            <div class="bg-slate-800 text-white px-5 py-3.5 flex items-center justify-between no-print">
+                <h4 class="font-bold text-sm flex items-center gap-2">
+                    <i class="fa-solid fa-print"></i> معاينة الطباعة
+                </h4>
+                <button onclick="closePrintModal()" class="text-slate-300 hover:text-white">
+                    <i class="fa-solid fa-xmark text-lg"></i>
+                </button>
+            </div>
+            
+            <!-- المنطقة القابلة للطباعة -->
+            <div id="print-area" class="p-6 text-slate-800">
+                <!-- يتم حقن محتوى الإيصال هنا -->
+            </div>
+
+            <div class="bg-slate-50 px-5 py-3.5 border-t border-slate-200 flex justify-end gap-2 no-print">
+                <button onclick="closePrintModal()" class="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-sm">
+                    إغلاق
+                </button>
+                <button onclick="window.print()" class="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm flex items-center gap-2">
+                    <i class="fa-solid fa-print"></i> طباعة الآن
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // =========================================================
+        // 1. البيانات الأولية وحالة النظام (State)
+        // =========================================================
+        const quickServices = [
+            { id: 's1', name: 'كشف طوارئ', price: 150, icon: 'fa-user-doctor' },
+            { id: 's2', name: 'تركيب كانيولا', price: 50, icon: 'fa-syringe' },
+            { id: 's3', name: 'محلول ملحي / جلوكوز', price: 85, icon: 'fa-droplet' },
+            { id: 's4', name: 'رسم قلب ECG', price: 120, icon: 'fa-heart-pulse' },
+            { id: 's5', name: 'غيار جرح وتعقيم', price: 100, icon: 'fa-bandage' },
+            { id: 's6', name: 'جلسة بخار (نبيولايزر)', price: 75, icon: 'fa-lungs' },
+            { id: 's7', name: 'أشعة عادية X-Ray', price: 200, icon: 'fa-x-ray' },
+            { id: 's8', name: 'تحليل صورة دم CBC', price: 140, icon: 'fa-vial' }
+        ];
+
+        // سلة إجراءات الطوارئ الحالية
+        let emergencyCart = [];
+
+        // الفاتورة المحددة حالياً في شاشة الحسابات
+        let selectedInvoiceId = null;
+
+        // قاعدة بيانات تجريبية حية للمرضى والفواتير
+        let tickets = [
+            {
+                id: 1001,
+                source: 'طوارئ',
+                patientName: 'محمود سعيد إبراهيم',
+                age: 42,
+                phone: '01012345678',
+                complaint: 'ألم بالصدر وضيق تنفس',
+                items: [
+                    { name: 'كشف طوارئ', price: 150, qty: 1 },
+                    { name: 'رسم قلب ECG', price: 120, qty: 1 },
+                    { name: 'تركيب كانيولا', price: 50, qty: 1 }
+                ],
+                discount: 0,
+                status: 'pending_payment', // under_treatment | pending_payment | paid
+                admissionStatus: 'طوارئ', // طوارئ | عيادات خارجية | قسم داخلي | عمليات | طلب تقفيل حساب
+                paymentMethod: null,
+                createdAt: '10:15 ص',
+                paidAt: null
+            },
+            {
+                id: 1002,
+                source: 'عيادات خارجية',
+                patientName: 'سارة علي حسن',
+                age: 29,
+                phone: '01198765432',
+                complaint: 'كشف عظام',
+                items: [
+                    { name: 'كشف عظام', price: 250, qty: 1 }
+                ],
+                discount: 0,
+                status: 'paid',
+                admissionStatus: 'عيادات خارجية',
+                paymentMethod: 'نقدي (كاش)',
+                createdAt: '09:40 ص',
+                paidAt: '09:45 ص'
+            }
+        ];
+
+        let nextTicketId = 1003;
+        window.tickets = tickets;
+        window.nextTicketId = nextTicketId;
+
+        function updateSyncIndicator() {
+            const dot = document.getElementById('sync-status-dot');
+            const textEl = document.getElementById('sync-status-text');
+            if (!dot || !textEl) return;
+
+            const msg = window.cloudState?.statusMessage || 'نظام الربط اللحظي (طوارئ • استقبال • حسابات)';
+            const isOnline = Boolean(window.cloudState?.enabled);
+            dot.className = `w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`;
+            textEl.innerHTML = `<span id="sync-status-dot" class="${dot.className}"></span><span>${msg}</span>`;
+        }
+        window.updateSyncIndicator = updateSyncIndicator;
+
+        // =========================================================
+        // 2. التهيئة والتنقل بين الشاشات
+        // =========================================================
+        window.onload = function() {
+            renderQuickServices();
+            updateSyncIndicator();
+            renderAllViews();
+        };
+
+        function switchTab(tabName) {
+            const tabs = ['emergency', 'reception', 'accounting'];
+            tabs.forEach(t => {
+                const view = document.getElementById(`view-${t}`);
+                const btn = document.getElementById(`tab-${t}`);
+                if (t === tabName) {
+                    view.classList.remove('hidden');
+                    btn.className = 'flex-1 min-w-[140px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-sm transition-all bg-blue-600 text-white shadow-md shadow-blue-200 relative';
+                } else {
+                    view.classList.add('hidden');
+                    btn.className = 'flex-1 min-w-[140px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-bold text-sm transition-all bg-slate-100 text-slate-600 hover:bg-slate-200 relative';
+                }
+            });
+            renderAllViews();
+        }
+
+        function showToast(message, type = 'success') {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            const colors = type === 'success'
+                ? 'bg-emerald-600 text-white'
+                : type === 'warning'
+                ? 'bg-amber-500 text-white'
+                : 'bg-rose-600 text-white';
+
+            toast.className = `${colors} px-4 py-3 rounded-xl shadow-lg font-bold text-xs sm:text-sm flex items-center gap-2.5 transform transition-all duration-300 pointer-events-auto`;
+            toast.innerHTML = `<i class="fa-solid ${type === 'success' ? 'fa-circle-check' : 'fa-circle-exclamation'} text-base"></i><span>${message}</span>`;
+            container.appendChild(toast);
+
+            setTimeout(() => {
+                toast.style.opacity = '0';
+                setTimeout(() => toast.remove(), 300);
+            }, 3200);
+        }
+        window.showToast = showToast;
+
+        function getCurrentTimeStr() {
+            return new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+        }
+
+        // =========================================================
+        // 3. منطق قسم الطوارئ (Emergency)
+        // =========================================================
+        function renderQuickServices() {
+            const grid = document.getElementById('quick-services-grid');
+            grid.innerHTML = quickServices.map(s => `
+                <button type="button" onclick="addServiceToCart('${s.name}', ${s.price})"
+                    class="p-3 rounded-xl border border-slate-200 hover:border-blue-500 hover:bg-blue-50/70 bg-white text-right transition group flex flex-col justify-between">
+                    <div class="flex items-center justify-between w-full mb-1.5">
+                        <span class="w-7 h-7 rounded-lg bg-blue-50 group-hover:bg-blue-600 group-hover:text-white text-blue-600 flex items-center justify-center text-xs transition">
+                            <i class="fa-solid ${s.icon}"></i>
+                        </span>
+                        <span class="text-xs font-extrabold text-blue-700">${s.price} ج.م</span>
+                    </div>
+                    <span class="text-xs font-bold text-slate-700 group-hover:text-slate-900 line-clamp-1">${s.name}</span>
+                </button>
+            `).join('');
+        }
+
+        function addServiceToCart(name, price) {
+            const existing = emergencyCart.find(item => item.name === name && item.price === price);
+            if (existing) {
+                existing.qty += 1;
+            } else {
+                emergencyCart.push({ name, price: Number(price), qty: 1 });
+            }
+            renderEmergencyCart();
+        }
+
+        function addCustomServiceToCart() {
+            const nameInput = document.getElementById('custom-item-name');
+            const priceInput = document.getElementById('custom-item-price');
+            const name = nameInput.value.trim();
+            const price = parseFloat(priceInput.value);
+
+            if (!name || isNaN(price) || price <= 0) {
+                showToast('يرجى إدخال اسم الخدمة وسعر صحيح', 'error');
+                return;
+            }
+            addServiceToCart(name, price);
+            nameInput.value = '';
+            priceInput.value = '';
+        }
+
+        function updateCartQty(index, delta) {
+            emergencyCart[index].qty += delta;
+            if (emergencyCart[index].qty <= 0) {
+                emergencyCart.splice(index, 1);
+            }
+            renderEmergencyCart();
+        }
+
+        function renderEmergencyCart() {
+            const list = document.getElementById('er-cart-list');
+            const countBadge = document.getElementById('er-items-count');
+            const totalEl = document.getElementById('er-cart-total');
+
+            const totalQty = emergencyCart.reduce((acc, i) => acc + i.qty, 0);
+            const totalAmount = emergencyCart.reduce((acc, i) => acc + (i.price * i.qty), 0);
+
+            countBadge.textContent = `${totalQty} بنود`;
+            totalEl.textContent = `${totalAmount.toLocaleString()} ج.م`;
+
+            if (emergencyCart.length === 0) {
+                list.innerHTML = `
+                    <div class="text-center py-10 text-slate-400 text-sm">
+                        <i class="fa-solid fa-basket-shopping text-2xl mb-2 block opacity-40"></i>
+                        لم يتم اختيار أي إجراءات بعد
+                    </div>`;
+                return;
+            }
+
+            list.innerHTML = emergencyCart.map((item, idx) => `
+                <div class="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                    <div class="flex-1 pl-2">
+                        <p class="text-xs font-extrabold text-slate-800">${item.name}</p>
+                        <p class="text-[11px] text-slate-500">${item.price} ج.م × ${item.qty} = <strong class="text-blue-700">${item.price * item.qty} ج.م</strong></p>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                        <button type="button" onclick="updateCartQty(${idx}, -1)" class="w-6 h-6 rounded-lg bg-white border border-slate-300 text-slate-700 hover:bg-rose-50 hover:text-rose-600 font-bold text-xs">-</button>
+                        <span class="text-xs font-extrabold w-5 text-center">${item.qty}</span>
+                        <button type="button" onclick="updateCartQty(${idx}, 1)" class="w-6 h-6 rounded-lg bg-white border border-slate-300 text-slate-700 hover:bg-blue-50 hover:text-blue-600 font-bold text-xs">+</button>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function resetEmergencyForm() {
+            document.getElementById('er-name').value = '';
+            document.getElementById('er-age').value = '';
+            document.getElementById('er-phone').value = '';
+            document.getElementById('er-complaint').value = '';
+            emergencyCart = [];
+            renderEmergencyCart();
+        }
+
+        function submitEmergencyTicket(status) {
+            const name = document.getElementById('er-name').value.trim();
+            const age = document.getElementById('er-age').value.trim();
+            const phone = document.getElementById('er-phone').value.trim();
+            const complaint = document.getElementById('er-complaint').value.trim() || 'حالة طوارئ';
+
+            if (!name) {
+                showToast('يرجى إدخال اسم المريض أولاً', 'error');
+                return;
+            }
+            if (emergencyCart.length === 0) {
+                showToast('يرجى إضافة إجراء طبي واحد على الأقل', 'error');
+                return;
+            }
+
+            const newTicket = {
+                id: nextTicketId++,
+                source: 'طوارئ',
+                patientName: name,
+                age: age || '-',
+                phone: phone || '-',
+                complaint: complaint,
+                items: JSON.parse(JSON.stringify(emergencyCart)),
+                discount: 0,
+                status: status,
+                admissionStatus: 'طوارئ',
+                paymentMethod: null,
+                createdAt: getCurrentTimeStr(),
+                paidAt: null
+            };
+
+            tickets.unshift(newTicket);
+            window.tickets = tickets;
+            window.nextTicketId = nextTicketId;
+            resetEmergencyForm();
+            renderAllViews();
+            window.saveTicketToCloud?.(newTicket);
+
+            if (status === 'pending_payment') {
+                showToast(`تم إرسال فاتورة (${name}) إلى جهاز الحسابات فوراً!`);
+            } else {
+                showToast(`تم حفظ حالة (${name}) تحت العلاج في الطوارئ`, 'warning');
+            }
+        }
+
+        function sendExistingTicketToCashier(ticketId) {
+            const ticket = tickets.find(t => t.id === ticketId);
+            if (ticket) {
+                ticket.status = 'pending_payment';
+                renderAllViews();
+                window.patchTicketInCloud?.(ticket.id, { status: 'pending_payment' });
+                showToast(`تم تحويل حساب (${ticket.patientName}) إلى الخزينة`);
+            }
+        }
+
+        // =========================================================
+        // 4. منطق قسم الاستقبال (Reception)
+        // =========================================================
+        function submitReceptionBooking() {
+            const name = document.getElementById('rec-name').value.trim();
+            const phone = document.getElementById('rec-phone').value.trim();
+            const clinicVal = document.getElementById('rec-clinic').value;
+
+            if (!name) {
+                showToast('يرجى إدخال اسم المريض لحجز العيادة', 'error');
+                return;
+            }
+
+            const [serviceName, priceStr] = clinicVal.split('|');
+            const newTicket = {
+                id: nextTicketId++,
+                source: 'عيادات خارجية',
+                patientName: name,
+                age: '-',
+                phone: phone || '-',
+                complaint: serviceName,
+                items: [{ name: serviceName, price: Number(priceStr), qty: 1 }],
+                discount: 0,
+                status: 'pending_payment',
+                admissionStatus: 'عيادات خارجية',
+                paymentMethod: null,
+                createdAt: getCurrentTimeStr(),
+                paidAt: null
+            };
+
+            tickets.unshift(newTicket);
+            window.tickets = tickets;
+            window.nextTicketId = nextTicketId;
+            document.getElementById('rec-name').value = '';
+            document.getElementById('rec-phone').value = '';
+            renderAllViews();
+            window.saveTicketToCloud?.(newTicket);
+            showToast(`تم تسجيل حجز (${name}) وإرساله للخزينة للسداد`);
+        }
+
+        // تحويل المريض إلى قسم داخلي أو عمليات أو طلب تقفيل حساب
+        function transferPatientInReception(ticketId, targetType) {
+            const ticket = tickets.find(t => t.id === ticketId);
+            if (!ticket) return;
+
+            let addedItem = null;
+            let nextAdmissionStatus = ticket.admissionStatus;
+
+            if (targetType === 'inpatient') {
+                nextAdmissionStatus = 'قسم داخلي';
+                addedItem = { name: 'إقامة قسم داخلي (يوم)', price: 450, qty: 1 };
+                ticket.items.push(addedItem);
+                ticket.complaint = `${ticket.complaint} • تحويل قسم داخلي`;
+            } else if (targetType === 'surgery') {
+                nextAdmissionStatus = 'عمليات';
+                addedItem = { name: 'تجهيز وحجز غرفة عمليات', price: 1200, qty: 1 };
+                ticket.items.push(addedItem);
+                ticket.complaint = `${ticket.complaint} • تحويل عمليات`;
+            } else if (targetType === 'close_bill') {
+                nextAdmissionStatus = 'طلب تقفيل حساب';
+            }
+
+            ticket.admissionStatus = nextAdmissionStatus;
+            ticket.status = 'pending_payment';
+
+            renderAllViews();
+            window.patchTicketInCloud?.(ticket.id, {
+                admissionStatus: ticket.admissionStatus,
+                complaint: ticket.complaint,
+                items: ticket.items,
+                status: ticket.status
+            });
+
+            if (targetType === 'close_bill') {
+                showToast(`تم إرسال طلب تقفيل حساب (${ticket.patientName}) إلى الحسابات`, 'warning');
+            } else {
+                showToast(`تم تحويل (${ticket.patientName}) إلى (${nextAdmissionStatus}) وإرسال البند للخزينة`);
+            }
+        }
+
+        function checkAdmissionOrDischargeGate(ticketId, actionKind) {
+            const ticket = tickets.find(t => t.id === ticketId);
+            if (!ticket) return;
+
+            if (ticket.status !== 'paid') {
+                showToast(`تنبيه: (${ticket.patientName}) لم يسدد الحساب بعد؛ لا يمكن إصدار إذن ${actionKind === 'discharge' ? 'الخروج' : 'الدخول'} قبل السداد!`, 'error');
+                return;
+            }
+
+            if (actionKind === 'discharge') {
+                openPrintDischargeClearance(ticket.id);
+            } else {
+                openPrintEntryPermit(ticket.id);
+            }
+        }
+
+        // =========================================================
+        // 5. منطق قسم الحسابات والخزينة (Accounting & Cashier)
+        // =========================================================
+        function selectInvoiceForPayment(ticketId) {
+            selectedInvoiceId = ticketId;
+            document.getElementById('inv-discount').value = 0;
+            renderAccountingDetails();
+            renderAllViews();
+        }
+
+        function renderAccountingDetails() {
+            const emptyBox = document.getElementById('acc-empty-selection');
+            const detailsBox = document.getElementById('acc-invoice-details');
+
+            const ticket = tickets.find(t => t.id === selectedInvoiceId && t.status === 'pending_payment');
+            if (!ticket) {
+                emptyBox.classList.remove('hidden');
+                detailsBox.classList.add('hidden');
+                return;
+            }
+
+            emptyBox.classList.add('hidden');
+            detailsBox.classList.remove('hidden');
+
+            document.getElementById('inv-source-badge').textContent = ticket.source;
+            document.getElementById('inv-patient-name').textContent = ticket.patientName;
+            document.getElementById('inv-meta').textContent = `رقم الفاتورة: #${ticket.id} • التوقيت: ${ticket.createdAt} • الهاتف: ${ticket.phone}`;
+
+            const subtotal = ticket.items.reduce((sum, i) => sum + (i.price * i.qty), 0);
+            document.getElementById('inv-subtotal').textContent = `${subtotal.toLocaleString()} ج.م`;
+
+            const tbody = document.getElementById('inv-items-tbody');
+            tbody.innerHTML = ticket.items.map(item => `
+                <tr>
+                    <td class="py-2.5 px-3 font-bold text-slate-800">${item.name}</td>
+                    <td class="py-2.5 px-3 text-center font-bold">${item.qty}</td>
+                    <td class="py-2.5 px-3 text-left text-slate-600">${item.price} ج.م</td>
+                    <td class="py-2.5 px-3 text-left font-extrabold text-slate-800">${(item.price * item.qty).toLocaleString()} ج.م</td>
+                </tr>
+            `).join('');
+
+            recalculateInvoiceTotal();
+        }
+
+        function recalculateInvoiceTotal() {
+            const ticket = tickets.find(t => t.id === selectedInvoiceId);
+            if (!ticket) return;
+
+            const subtotal = ticket.items.reduce((sum, i) => sum + (i.price * i.qty), 0);
+            let discount = parseFloat(document.getElementById('inv-discount').value) || 0;
+            if (discount < 0) discount = 0;
+            if (discount > subtotal) discount = subtotal;
+
+            const net = subtotal - discount;
+            document.getElementById('inv-net-total').textContent = `${net.toLocaleString()} ج.م`;
+        }
+
+        function confirmPayment() {
+            const ticket = tickets.find(t => t.id === selectedInvoiceId);
+            if (!ticket) return;
+
+            const subtotal = ticket.items.reduce((sum, i) => sum + (i.price * i.qty), 0);
+            let discount = parseFloat(document.getElementById('inv-discount').value) || 0;
+            if (discount < 0) discount = 0;
+            if (discount > subtotal) discount = subtotal;
+
+            const method = document.getElementById('inv-payment-method').value;
+
+            ticket.discount = discount;
+            ticket.paymentMethod = method;
+            ticket.status = 'paid';
+            ticket.paidAt = getCurrentTimeStr();
+
+            selectedInvoiceId = null;
+            renderAllViews();
+            window.patchTicketInCloud?.(ticket.id, {
+                discount: ticket.discount,
+                paymentMethod: ticket.paymentMethod,
+                status: ticket.status,
+                paidAt: ticket.paidAt
+            });
+            showToast(`تم تحصيل الفاتورة #${ticket.id} بنجاح وتحديث حالة المريض`);
+            openPrintReceipt(ticket.id);
+        }
+
+        // =========================================================
+        // 6. تحديث الجداول والإحصائيات في كل الشاشات
+        // =========================================================
+        function getStatusBadge(status) {
+            if (status === 'paid') {
+                return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-800"><i class="fa-solid fa-circle-check"></i> خالص السداد</span>`;
+            } else if (status === 'pending_payment') {
+                return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold bg-amber-100 text-amber-800"><i class="fa-solid fa-clock"></i> في انتظار الدفع</span>`;
+            } else {
+                return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold bg-blue-100 text-blue-800"><i class="fa-solid fa-bed-pulse"></i> تحت العلاج</span>`;
+            }
+        }
+
+        function renderAllViews() {
+            tickets = window.tickets || tickets;
+            // 1. تحديث الإحصائيات العلوية
+            const paidTickets = tickets.filter(t => t.status === 'paid');
+            const pendingTickets = tickets.filter(t => t.status === 'pending_payment');
+
+            const totalRevenue = paidTickets.reduce((sum, t) => {
+                const sub = t.items.reduce((s, i) => s + i.price * i.qty, 0);
+                return sum + (sub - t.discount);
+            }, 0);
+
+            document.getElementById('stat-revenue').textContent = `${totalRevenue.toLocaleString()} ج.م`;
+            document.getElementById('stat-pending').textContent = pendingTickets.length;
+            document.getElementById('stat-paid').textContent = paidTickets.length;
+
+            const navBadge = document.getElementById('badge-pending-count');
+            if (pendingTickets.length > 0) {
+                navBadge.textContent = pendingTickets.length;
+                navBadge.classList.remove('hidden');
+            } else {
+                navBadge.classList.add('hidden');
+            }
+
+            // 2. جدول الطوارئ
+            const erTickets = tickets.filter(t => t.source === 'طوارئ');
+            const erTable = document.getElementById('er-patients-table');
+            erTable.innerHTML = erTickets.map(t => {
+                const total = t.items.reduce((s, i) => s + i.price * i.qty, 0);
+                return `
+                    <tr class="hover:bg-slate-50/80 transition">
+                        <td class="py-3 px-4 font-extrabold text-blue-700">#${t.id}</td>
+                        <td class="py-3 px-4 font-bold text-slate-800">${t.patientName}</td>
+                        <td class="py-3 px-4 text-slate-600 text-xs">${t.complaint}</td>
+                        <td class="py-3 px-4 text-xs text-slate-600">${t.items.map(i => `${i.name} (${i.qty})`).join('، ')}</td>
+                        <td class="py-3 px-4 font-extrabold text-slate-800">${total.toLocaleString()} ج.م</td>
+                        <td class="py-3 px-4">${getStatusBadge(t.status)}</td>
+                        <td class="py-3 px-4">
+                            ${t.status === 'under_treatment'
+                                ? `<button onclick="sendExistingTicketToCashier(${t.id})" class="text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded-lg transition">إرسال للحسابات</button>`
+                                : t.status === 'paid'
+                                ? `<button onclick="openPrintReceipt(${t.id})" class="text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg transition"><i class="fa-solid fa-print ml-1"></i> الإيصال</button>`
+                                : `<span class="text-xs text-amber-600 font-bold">بانتظار الخزينة...</span>`
+                            }
+                        </td>
+                    </tr>
+                `;
+            }).join('') || `<tr><td colspan="7" class="text-center py-6 text-slate-400">لا توجد حالات طوارئ مسجلة بعد</td></tr>`;
+
+            // 3. جدول الاستقبال الشامل
+            const searchTerm = (document.getElementById('rec-search')?.value || '').trim().toLowerCase();
+            const filteredTickets = tickets.filter(t =>
+                t.patientName.toLowerCase().includes(searchTerm) || String(t.id).includes(searchTerm)
+            );
+
+            const recTable = document.getElementById('rec-all-patients-table');
+            recTable.innerHTML = filteredTickets.map(t => {
+                const total = t.items.reduce((s, i) => s + i.price * i.qty, 0) - t.discount;
+                const admBadge = t.admissionStatus || t.source;
+                return `
+                    <tr class="hover:bg-slate-50/80 transition">
+                        <td class="py-3 px-4 font-extrabold text-slate-700">#${t.id}</td>
+                        <td class="py-3 px-4">
+                            <span class="text-xs font-bold px-2 py-0.5 rounded-md ${t.source === 'طوارئ' ? 'bg-rose-50 text-rose-700' : 'bg-indigo-50 text-indigo-700'}">${t.source}</span>
+                            <span class="block text-[11px] font-bold text-slate-500 mt-1">${admBadge}</span>
+                        </td>
+                        <td class="py-3 px-4 font-bold text-slate-800">${t.patientName}</td>
+                        <td class="py-3 px-4 text-xs text-slate-500">${t.phone}</td>
+                        <td class="py-3 px-4 text-xs text-slate-600">${t.complaint}</td>
+                        <td class="py-3 px-4 font-extrabold text-slate-800">${total.toLocaleString()} ج.م</td>
+                        <td class="py-3 px-4">${getStatusBadge(t.status)}</td>
+                        <td class="py-3 px-4">
+                            <div class="flex flex-wrap gap-1.5">
+                                <button onclick="transferPatientInReception(${t.id}, 'inpatient')" class="text-[11px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-2 py-1 rounded-lg transition">قسم داخلي</button>
+                                <button onclick="transferPatientInReception(${t.id}, 'surgery')" class="text-[11px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 px-2 py-1 rounded-lg transition">عمليات</button>
+                                <button onclick="transferPatientInReception(${t.id}, 'close_bill')" class="text-[11px] font-bold bg-amber-50 hover:bg-amber-100 text-amber-800 px-2 py-1 rounded-lg transition">تقفيل حساب</button>
+                            </div>
+                        </td>
+                        <td class="py-3 px-4">
+                            ${t.status === 'paid'
+                                ? `<div class="flex flex-wrap gap-1.5">
+                                        <button onclick="checkAdmissionOrDischargeGate(${t.id}, 'entry')" class="text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 rounded-lg transition"><i class="fa-solid fa-ticket ml-1"></i> دخول</button>
+                                        <button onclick="checkAdmissionOrDischargeGate(${t.id}, 'discharge')" class="text-xs font-bold bg-slate-800 hover:bg-slate-900 text-white px-2.5 py-1.5 rounded-lg transition"><i class="fa-solid fa-door-open ml-1"></i> خروج</button>
+                                   </div>`
+                                : `<button onclick="checkAdmissionOrDischargeGate(${t.id}, 'entry')" class="text-xs font-bold bg-slate-100 text-slate-500 px-2.5 py-1.5 rounded-lg cursor-not-allowed" title="يجب سداد الفاتورة أولاً">بانتظار السداد</button>`
+                            }
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            // 4. قائمة الفواتير المعلقة في الحسابات
+            document.getElementById('acc-pending-badge').textContent = `${pendingTickets.length} معلقة`;
+            const accPendingList = document.getElementById('acc-pending-list');
+            if (pendingTickets.length === 0) {
+                accPendingList.innerHTML = `
+                    <div class="text-center py-10 text-slate-400 text-sm bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                        <i class="fa-solid fa-check-double text-2xl text-emerald-500 mb-2 block"></i>
+                        لا توجد فواتير معلقة حالياً
+                    </div>`;
+            } else {
+                accPendingList.innerHTML = pendingTickets.map(t => {
+                    const total = t.items.reduce((s, i) => s + i.price * i.qty, 0);
+                    const isSelected = t.id === selectedInvoiceId;
+                    return `
+                        <div onclick="selectInvoiceForPayment(${t.id})"
+                            class="cursor-pointer p-4 rounded-xl border transition-all ${isSelected ? 'border-blue-600 bg-blue-50/70 ring-2 ring-blue-200' : 'border-slate-200 hover:border-amber-400 bg-white'}">
+                            <div class="flex items-center justify-between mb-1.5">
+                                <span class="text-xs font-extrabold px-2 py-0.5 rounded ${t.source === 'طوارئ' ? 'bg-rose-100 text-rose-700' : 'bg-indigo-100 text-indigo-700'}">${t.source} • #${t.id}</span>
+                                <span class="text-xs text-slate-400 font-semibold">${t.createdAt}</span>
+                            </div>
+                            <div class="flex items-center justify-between">
+                                <div>
+                                    <h4 class="font-extrabold text-slate-800 text-sm">${t.patientName}</h4>
+                                    <p class="text-xs text-slate-500 mt-0.5">${t.items.length} بنود طبية</p>
+                                </div>
+                                <span class="text-base font-extrabold text-amber-700">${total.toLocaleString()} ج.م</span>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            }
+
+            renderAccountingDetails();
+
+            // 5. جدول المقبوضات المسددة في الحسابات
+            const accPaidTable = document.getElementById('acc-paid-table');
+            accPaidTable.innerHTML = paidTickets.map(t => {
+                const sub = t.items.reduce((s, i) => s + i.price * i.qty, 0);
+                const net = sub - t.discount;
+                return `
+                    <tr class="hover:bg-slate-50">
+                        <td class="py-3 px-4 font-extrabold text-emerald-700">#${t.id}</td>
+                        <td class="py-3 px-4 font-bold text-slate-800">${t.patientName}</td>
+                        <td class="py-3 px-4 text-xs">${t.source}</td>
+                        <td class="py-3 px-4 text-xs font-bold text-slate-600">${t.paymentMethod}</td>
+                        <td class="py-3 px-4 text-xs text-rose-600">${t.discount > 0 ? t.discount + ' ج.م' : '-'}</td>
+                        <td class="py-3 px-4 font-extrabold text-emerald-800">${net.toLocaleString()} ج.م</td>
+                        <td class="py-3 px-4 text-xs text-slate-500">${t.paidAt}</td>
+                        <td class="py-3 px-4">
+                            <button onclick="openPrintReceipt(${t.id})" class="text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg">
+                                <i class="fa-solid fa-print"></i> طباعة
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            }).join('') || `<tr><td colspan="8" class="text-center py-6 text-slate-400">لم يتم تحصيل أي فواتير في هذه الوردية بعد</td></tr>`;
+        }
+        window.renderAllViews = renderAllViews;
+
+        // =========================================================
+        // 7. الطباعة (إيصال الخزينة وإذن دخول الاستقبال)
+        // =========================================================
+        function openPrintReceipt(ticketId) {
+            const t = tickets.find(x => x.id === ticketId);
+            if (!t) return;
+
+            const sub = t.items.reduce((s, i) => s + i.price * i.qty, 0);
+            const net = sub - t.discount;
+
+            const printArea = document.getElementById('print-area');
+            printArea.innerHTML = `
+                <div class="border-2 border-slate-800 rounded-xl p-5 space-y-4">
+                    <div class="text-center border-b border-dashed border-slate-300 pb-3">
+                        <h2 class="text-lg font-extrabold">مستشفى الشفاء التخصصي</h2>
+                        <p class="text-xs text-slate-500">إيصال سداد نقدية - الخزينة العامة</p>
+                        <p class="text-xs font-bold mt-1">رقم الإيصال: #${t.id} | التاريخ: ${new Date().toLocaleDateString('ar-EG')}</p>
+                    </div>
+                    <div class="text-xs space-y-1">
+                        <p><strong>اسم المريض:</strong> ${t.patientName}</p>
+                        <p><strong>القسم:</strong> ${t.source}</p>
+                        <p><strong>طريقة الدفع:</strong> ${t.paymentMethod || 'نقدي'}</p>
+                        <p><strong>وقت السداد:</strong> ${t.paidAt || getCurrentTimeStr()}</p>
+                    </div>
+                    <table class="w-full text-xs border-t border-b border-slate-300 py-2">
+                        <thead>
+                            <tr class="border-b border-slate-200">
+                                <th class="py-1.5 text-right">البيان</th>
+                                <th class="py-1.5 text-center">الكمية</th>
+                                <th class="py-1.5 text-left">القيمة</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${t.items.map(i => `
+                                <tr>
+                                    <td class="py-1">${i.name}</td>
+                                    <td class="py-1 text-center">${i.qty}</td>
+                                    <td class="py-1 text-left">${i.price * i.qty} ج.م</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                    <div class="text-xs space-y-1 pt-1">
+                        <div class="flex justify-between"><span>الإجمالي:</span><span>${sub} ج.م</span></div>
+                        ${t.discount > 0 ? `<div class="flex justify-between text-rose-600"><span>الخصم:</span><span>- ${t.discount} ج.م</span></div>` : ''}
+                        <div class="flex justify-between text-base font-extrabold border-t border-slate-300 pt-2">
+                            <span>المدفوع:</span><span>${net} ج.م</span>
+                        </div>
+                    </div>
+                    <div class="text-center text-[11px] text-slate-500 pt-2 border-t border-dashed border-slate-300">
+                        خالص السداد • نتمنى لكم الشفاء العاجل
+                    </div>
+                </div>
+            `;
+            const modal = document.getElementById('print-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function openPrintEntryPermit(ticketId) {
+            const t = tickets.find(x => x.id === ticketId);
+            if (!t) return;
+
+            const printArea = document.getElementById('print-area');
+            printArea.innerHTML = `
+                <div class="border-2 border-emerald-700 rounded-xl p-5 space-y-4 text-center">
+                    <div class="border-b border-slate-200 pb-3">
+                        <h2 class="text-lg font-extrabold text-slate-900">مستشفى الشفاء التخصصي</h2>
+                        <span class="inline-block mt-1 px-3 py-1 bg-emerald-100 text-emerald-800 rounded-full text-xs font-extrabold">إذن دخول وكشف طبي (خالص السداد)</span>
+                    </div>
+                    <div class="text-right text-sm space-y-2 bg-slate-50 p-4 rounded-xl">
+                        <p><strong>رقم التذكرة:</strong> #${t.id}</p>
+                        <p><strong>اسم المريض:</strong> ${t.patientName}</p>
+                        <p><strong>القسم / المسار:</strong> ${t.admissionStatus || t.source} (${t.complaint})</p>
+                        <p><strong>حالة الحساب:</strong> مسدد بالكامل بالخزينة (${t.paidAt})</p>
+                    </div>
+                    <p class="text-xs text-slate-500">يُسلّم هذا الإذن لممرضة العيادة أو القسم المختص</p>
+                </div>
+            `;
+            const modal = document.getElementById('print-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function openPrintDischargeClearance(ticketId) {
+            const t = tickets.find(x => x.id === ticketId);
+            if (!t) return;
+            const sub = t.items.reduce((s, i) => s + i.price * i.qty, 0);
+            const net = sub - t.discount;
+
+            const printArea = document.getElementById('print-area');
+            printArea.innerHTML = `
+                <div class="border-2 border-slate-800 rounded-xl p-5 space-y-4 text-center">
+                    <div class="border-b border-slate-200 pb-3">
+                        <h2 class="text-lg font-extrabold text-slate-900">مستشفى الشفاء التخصصي</h2>
+                        <span class="inline-block mt-1 px-3 py-1 bg-emerald-100 text-emerald-800 rounded-full text-xs font-extrabold">إذن خروج وإخلاء طرف مالي</span>
+                    </div>
+                    <div class="text-right text-sm space-y-2 bg-slate-50 p-4 rounded-xl">
+                        <p><strong>رقم الملف:</strong> #${t.id}</p>
+                        <p><strong>اسم المريض:</strong> ${t.patientName}</p>
+                        <p><strong>القسم:</strong> ${t.admissionStatus || t.source}</p>
+                        <p><strong>إجمالي الحساب المسدد:</strong> ${net.toLocaleString()} ج.م (${t.paymentMethod || 'نقدي'})</p>
+                        <p><strong>وقت السداد:</strong> ${t.paidAt || '-'}</p>
+                    </div>
+                    <p class="text-xs text-slate-500">تمت مراجعة وتسوية الحساب بالكامل بالخزينة</p>
+                </div>
+            `;
+            const modal = document.getElementById('print-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function closePrintModal() {
+            const modal = document.getElementById('print-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+    </script>
+</body>
+</html>
